@@ -290,8 +290,8 @@ func (s *DeskServer) startRecorderLocked() {
 		"-p", "tune=zerolatency",
 		"-p", "profile=high",
 		"-p", "bframes=0",
-		"-p", "crf=18",
-		"-p", "x264-params=keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1:sliced-threads=0:slices=1:sync-lookahead=0:rc-lookahead=0:bframes=0:vbv-maxrate=16000:vbv-bufsize=8000:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+		"-p", "crf=20",
+		"-p", "x264-params=aud=1:keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1:sliced-threads=1:threads=6:sync-lookahead=0:rc-lookahead=0:bframes=0:vbv-maxrate=14000:vbv-bufsize=3500:colorprim=bt709:transfer=bt709:colormatrix=bt709",
 		"-m", "h264",
 		"-f", "/dev/stdout",
 	)
@@ -341,6 +341,17 @@ func findStartCode(b []byte, from int) (int, int) {
 func (s *DeskServer) streamAnnexB(r io.Reader, stopCh <-chan struct{}) {
 	buf := make([]byte, 64*1024)
 	var acc bytes.Buffer
+	var frameBuf bytes.Buffer
+
+	flushFrame := func() {
+		if frameBuf.Len() == 0 {
+			return
+		}
+		au := make([]byte, frameBuf.Len())
+		copy(au, frameBuf.Bytes())
+		frameBuf.Reset()
+		s.broadcastVideoPacket(au, false)
+	}
 
 	for {
 		select {
@@ -366,11 +377,21 @@ func (s *DeskServer) streamAnnexB(r io.Reader, stopCh <-chan struct{}) {
 				}
 				nalBody := data[pos+scLen : nextPos]
 				if len(nalBody) > 0 {
-					// Normalize every NAL unit to a clean 4-byte Annex-B start code (00 00 00 01)
-					nal := make([]byte, 4+len(nalBody))
-					copy(nal[0:4], startCode4)
-					copy(nal[4:], nalBody)
-					s.broadcastNAL(nal)
+					nalType := nalBody[0] & 0x1F
+					switch nalType {
+					case 9: // AUD (Access Unit Delimiter) -> complete frame boundary!
+						flushFrame()
+					case 6: // SEI metadata -> skip
+					case 7, 8: // SPS / PPS -> flush previous frame, cache & emit standalone config NAL
+						flushFrame()
+						nal := make([]byte, 4+len(nalBody))
+						copy(nal[0:4], startCode4)
+						copy(nal[4:], nalBody)
+						s.broadcastVideoPacket(nal, true)
+					case 1, 5: // P-slice or IDR-slice -> combine all slices of this frame into 1 complete Access Unit!
+						frameBuf.Write(startCode4)
+						frameBuf.Write(nalBody)
+					}
 				}
 				pos = nextPos
 				scLen = nextScLen
@@ -391,21 +412,19 @@ func (s *DeskServer) streamAnnexB(r io.Reader, stopCh <-chan struct{}) {
 	}
 }
 
-func (s *DeskServer) broadcastNAL(nal []byte) {
-	if len(nal) < 5 {
+func (s *DeskServer) broadcastVideoPacket(pkt []byte, isConfig bool) {
+	if len(pkt) < 5 {
 		return
 	}
-	nalType := nal[4] & 0x1F
-	// Skip SEI/AUD metadata NALs (6, 9) so MediaCodec gets clean SPS, PPS, IDR (5), and P-frames (1)
-	if nalType == 6 || nalType == 9 {
-		return
-	}
+	nalType := pkt[4] & 0x1F
 
 	s.mu.Lock()
-	if nalType == 7 {
-		s.spsBuf = append([]byte(nil), nal...)
-	} else if nalType == 8 {
-		s.ppsBuf = append([]byte(nil), nal...)
+	if isConfig {
+		if nalType == 7 {
+			s.spsBuf = append([]byte(nil), pkt...)
+		} else if nalType == 8 {
+			s.ppsBuf = append([]byte(nil), pkt...)
+		}
 	}
 	clients := make([]*Client, 0, len(s.clients))
 	for c := range s.clients {
@@ -414,7 +433,7 @@ func (s *DeskServer) broadcastNAL(nal []byte) {
 	s.mu.Unlock()
 
 	for _, c := range clients {
-		if err := c.sendFrame(pktVideo, nal); err != nil {
+		if err := c.sendFrame(pktVideo, pkt); err != nil {
 			_ = c.conn.Close()
 		}
 	}
