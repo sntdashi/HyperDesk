@@ -83,31 +83,90 @@ func (c *Client) sendFrame(pktType byte, payload []byte) error {
 	return nil
 }
 
-func findHyprSocket() string {
+func detectHyprRuntime() (sig string, sockPath string, waylandDisp string) {
 	rdir := os.Getenv("XDG_RUNTIME_DIR")
 	if rdir == "" {
 		rdir = fmt.Sprintf("/run/user/%d", os.Getuid())
 	}
-	sig := os.Getenv("HYPRLAND_INSTANCE_SIGNATURE")
-	if sig != "" {
-		p := filepath.Join(rdir, "hypr", sig, ".socket.sock")
-		if _, err := os.Stat(p); err == nil {
-			return p
+	// Always prefer the newest live Hyprland socket in XDG_RUNTIME_DIR/hypr/
+	matches, _ := filepath.Glob(filepath.Join(rdir, "hypr", "*", ".socket.sock"))
+	var newestTime time.Time
+	for _, m := range matches {
+		if fi, err := os.Stat(m); err == nil {
+			if fi.ModTime().After(newestTime) {
+				newestTime = fi.ModTime()
+				sockPath = m
+				sig = filepath.Base(filepath.Dir(m))
+			}
 		}
 	}
-	matches, _ := filepath.Glob(filepath.Join(rdir, "hypr", "*", ".socket.sock"))
-	if len(matches) > 0 {
-		return matches[0]
+	if sig == "" {
+		sig = os.Getenv("HYPRLAND_INSTANCE_SIGNATURE")
+		if sig != "" {
+			sockPath = filepath.Join(rdir, "hypr", sig, ".socket.sock")
+		}
 	}
-	return ""
+
+	// Find active Wayland display socket (wayland-1, wayland-0, ...)
+	waylandDisp = os.Getenv("WAYLAND_DISPLAY")
+	if waylandDisp == "" || !fileExists(filepath.Join(rdir, waylandDisp)) {
+		wMatches, _ := filepath.Glob(filepath.Join(rdir, "wayland-*"))
+		var wNewest time.Time
+		for _, w := range wMatches {
+			base := filepath.Base(w)
+			if strings.HasSuffix(base, ".lock") {
+				continue
+			}
+			if fi, err := os.Stat(w); err == nil {
+				if fi.ModTime().After(wNewest) {
+					wNewest = fi.ModTime()
+					waylandDisp = base
+				}
+			}
+		}
+	}
+	return sig, sockPath, waylandDisp
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func hyprExecEnv() []string {
+	sig, _, wdisp := detectHyprRuntime()
+	rdir := os.Getenv("XDG_RUNTIME_DIR")
+	if rdir == "" {
+		rdir = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+3)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "HYPRLAND_INSTANCE_SIGNATURE=") ||
+			strings.HasPrefix(kv, "WAYLAND_DISPLAY=") ||
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "XDG_RUNTIME_DIR="+rdir)
+	if sig != "" {
+		out = append(out, "HYPRLAND_INSTANCE_SIGNATURE="+sig)
+	}
+	if wdisp != "" {
+		out = append(out, "WAYLAND_DISPLAY="+wdisp)
+	}
+	return out
+}
+
+func hyprCmd(args ...string) *exec.Cmd {
+	c := exec.Command("hyprctl", args...)
+	c.Env = hyprExecEnv()
+	return c
 }
 
 func (s *DeskServer) hyprDispatch(cmd string) {
-	sock := s.hyprSock
-	if sock == "" {
-		sock = findHyprSocket()
-		s.hyprSock = sock
-	}
+	_, sock, _ := detectHyprRuntime()
 	if sock != "" {
 		conn, err := net.DialTimeout("unix", sock, 150*time.Millisecond)
 		if err == nil {
@@ -118,12 +177,12 @@ func (s *DeskServer) hyprDispatch(cmd string) {
 	}
 	parts := strings.Fields(cmd)
 	if len(parts) > 0 {
-		_ = exec.Command("hyprctl", parts...).Run()
+		_ = hyprCmd(parts...).Run()
 	}
 }
 
 func (s *DeskServer) queryHyperdeskMonitor() (hyprMonitor, bool) {
-	out, err := exec.Command("hyprctl", "monitors", "-j").Output()
+	out, err := hyprCmd("monitors", "-j").Output()
 	if err != nil {
 		return hyprMonitor{}, false
 	}
@@ -146,8 +205,8 @@ func (s *DeskServer) ensureMonitorAndStream() error {
 	m, ok := s.queryHyperdeskMonitor()
 	if !ok {
 		log.Printf("[hyperdeskd] creating headless Hyprland output %s", monitorName)
-		if err := exec.Command("hyprctl", "output", "create", "headless", monitorName).Run(); err != nil {
-			return fmt.Errorf("create headless output: %w", err)
+		if out, err := hyprCmd("output", "create", "headless", monitorName).CombinedOutput(); err != nil {
+			return fmt.Errorf("create headless output: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		time.Sleep(280 * time.Millisecond)
 		m, ok = s.queryHyperdeskMonitor()
@@ -174,7 +233,7 @@ func (s *DeskServer) teardownIfIdle() {
 	s.stopRecorderLocked()
 	if _, ok := s.queryHyperdeskMonitor(); ok {
 		log.Printf("[hyperdeskd] removing headless output %s", monitorName)
-		_ = exec.Command("hyprctl", "output", "remove", monitorName).Run()
+		_ = hyprCmd("output", "remove", monitorName).Run()
 	}
 	s.monAlive = false
 }
@@ -188,7 +247,7 @@ func (s *DeskServer) forceStop() {
 	s.stopRecorderLocked()
 	if _, ok := s.queryHyperdeskMonitor(); ok {
 		log.Printf("[hyperdeskd] removing headless output %s", monitorName)
-		_ = exec.Command("hyprctl", "output", "remove", monitorName).Run()
+		_ = hyprCmd("output", "remove", monitorName).Run()
 	}
 	s.monAlive = false
 	s.mu.Unlock()
@@ -235,6 +294,7 @@ func (s *DeskServer) startRecorderLocked() {
 		"-m", "h264",
 		"-f", "/dev/stdout",
 	)
+	cmd.Env = hyprExecEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		log.Printf("[hyperdeskd] stdout pipe err: %v", err)
@@ -550,9 +610,8 @@ func main() {
 	}
 
 	srv := &DeskServer{
-		clients:  make(map[*Client]bool),
-		mouse:    mouse,
-		hyprSock: findHyprSocket(),
+		clients: make(map[*Client]bool),
+		mouse:   mouse,
 	}
 	srv.startUnixControl()
 	startUDPBeacon()
