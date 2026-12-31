@@ -291,7 +291,7 @@ func (s *DeskServer) startRecorderLocked() {
 		"-p", "profile=high",
 		"-p", "bframes=0",
 		"-p", "crf=18",
-		"-p", "x264-params=keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1:slices=1:vbv-maxrate=16000:vbv-bufsize=8000:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+		"-p", "x264-params=keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1:sliced-threads=0:slices=1:sync-lookahead=0:rc-lookahead=0:bframes=0:vbv-maxrate=16000:vbv-bufsize=8000:colorprim=bt709:transfer=bt709:colormatrix=bt709",
 		"-m", "h264",
 		"-f", "/dev/stdout",
 	)
