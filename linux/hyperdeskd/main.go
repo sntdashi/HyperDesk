@@ -284,13 +284,14 @@ func (s *DeskServer) startRecorderLocked() {
 		"-o", monitorName,
 		"-r", "60",
 		"--no-dmabuf",
+		"-x", "yuv420p",
 		"-c", "libx264",
 		"-p", "preset=ultrafast",
 		"-p", "tune=zerolatency",
+		"-p", "profile=high",
 		"-p", "bframes=0",
-		"-p", "g=30",
-		"-p", "crf=23",
-		"-p", "x264-params=repeat-headers=1:annexb=1",
+		"-p", "crf=18",
+		"-p", "x264-params=keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1:slices=1:vbv-maxrate=16000:vbv-bufsize=8000:colorprim=bt709:transfer=bt709:colormatrix=bt709",
 		"-m", "h264",
 		"-f", "/dev/stdout",
 	)
@@ -320,6 +321,23 @@ func (s *DeskServer) startRecorderLocked() {
 
 var startCode4 = []byte{0x00, 0x00, 0x00, 0x01}
 
+// findStartCode finds the earliest Annex-B start code (00 00 00 01 or 00 00 01) in b[from:].
+// Returns (index, startCodeLen) or (-1, 0) if none found.
+func findStartCode(b []byte, from int) (int, int) {
+	n := len(b)
+	for i := from; i+2 < n; i++ {
+		if b[i] == 0x00 && b[i+1] == 0x00 {
+			if b[i+2] == 0x01 {
+				return i, 3
+			}
+			if i+3 < n && b[i+2] == 0x00 && b[i+3] == 0x01 {
+				return i, 4
+			}
+		}
+	}
+	return -1, 0
+}
+
 func (s *DeskServer) streamAnnexB(r io.Reader, stopCh <-chan struct{}) {
 	buf := make([]byte, 64*1024)
 	var acc bytes.Buffer
@@ -333,25 +351,29 @@ func (s *DeskServer) streamAnnexB(r io.Reader, stopCh <-chan struct{}) {
 		n, err := r.Read(buf)
 		if n > 0 {
 			acc.Write(buf[:n])
-			// Split complete NAL units on 00 00 00 01 boundaries
 			data := acc.Bytes()
-			first := bytes.Index(data, startCode4)
-			if first < 0 {
+			pos, scLen := findStartCode(data, 0)
+			if pos < 0 {
 				if acc.Len() > 2*1024*1024 {
 					acc.Reset()
 				}
 				continue
 			}
-			pos := first
 			for {
-				next := bytes.Index(data[pos+4:], startCode4)
-				if next < 0 {
+				nextPos, nextScLen := findStartCode(data, pos+scLen)
+				if nextPos < 0 {
 					break
 				}
-				nal := make([]byte, next+4)
-				copy(nal, data[pos:pos+next+4])
-				s.broadcastNAL(nal)
-				pos += next + 4
+				nalBody := data[pos+scLen : nextPos]
+				if len(nalBody) > 0 {
+					// Normalize every NAL unit to a clean 4-byte Annex-B start code (00 00 00 01)
+					nal := make([]byte, 4+len(nalBody))
+					copy(nal[0:4], startCode4)
+					copy(nal[4:], nalBody)
+					s.broadcastNAL(nal)
+				}
+				pos = nextPos
+				scLen = nextScLen
 			}
 			if pos > 0 {
 				rem := make([]byte, len(data)-pos)
@@ -374,6 +396,10 @@ func (s *DeskServer) broadcastNAL(nal []byte) {
 		return
 	}
 	nalType := nal[4] & 0x1F
+	// Skip SEI/AUD metadata NALs (6, 9) so MediaCodec gets clean SPS, PPS, IDR (5), and P-frames (1)
+	if nalType == 6 || nalType == 9 {
+		return
+	}
 
 	s.mu.Lock()
 	if nalType == 7 {
